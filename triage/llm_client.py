@@ -137,23 +137,66 @@ def _load_corrections(db) -> str:
         _corrections_cache = ("", now)
         return ""
 
-    lines = [
-        "\n**User-Confirmed Corrections** "
-        "(these override all other rules — follow them exactly):\n"
-    ]
-    for c in corrections:
-        lines.append(
-            f"USER CORRECTION — Cat {c['correct_category']} NOT Cat {c['wrong_category']}\n"
-            f"From: {c.get('sender', '')}\n"
-            f"Subject: {c.get('subject', '')}\n"
-            f"Snippet: {c.get('snippet', '')}\n"
-            f"→ Category: {c['correct_category']} "
-            f"({CATEGORY_NAMES.get(c['correct_category'], '')})\n"
-            f"→ Was wrongly classified as: {c['wrong_category']} "
-            f"({CATEGORY_NAMES.get(c['wrong_category'], '')})"
-        )
+    # Two kinds of record live in this collection, and rendering them the same
+    # way produced nonsense. A per-email correction has a message_id and the real
+    # subject/snippet the model got wrong. A blanket SENDER RULE, added with
+    # "emails from x@y should be category 5" over Telegram
+    # (telegram_commands.py `_cmd_add_correction`), has no message_id, no
+    # subject, a placeholder snippet, and wrong_category 0 — there was no
+    # misclassification, just an instruction. Rendered as a correction it became
+    # "Cat 2 NOT Cat 0 / Subject: / Snippet: Rule added via Telegram command",
+    # i.e. a few-shot example teaching the model to classify blank emails from a
+    # nonexistent category. `kind` marks new rules; the message_id test catches
+    # the ones already in Firestore.
+    rules = [c for c in corrections if c.get("kind") == "sender_rule" or not c.get("message_id")]
+    examples = [c for c in corrections if c not in rules]
 
-    formatted = "\n\n".join(lines)
+    sections: list[str] = []
+
+    if rules:
+        rule_lines = [
+            "\n**User-Defined Sender Rules** "
+            "(these override all other rules — follow them exactly):\n"
+        ]
+        for c in rules:
+            cat = c["correct_category"]
+            rule_lines.append(
+                f"- Any email from `{c.get('sender', '')}` is Category {cat} "
+                f"({CATEGORY_NAMES.get(cat, '')})."
+            )
+        sections.append("\n".join(rule_lines))
+
+    if examples:
+        example_lines = [
+            "\n**User-Confirmed Corrections** "
+            "(these override all other rules — follow them exactly):\n"
+        ]
+        for c in examples:
+            wrong = c.get("wrong_category")
+            # Only claim a specific wrong answer when one was actually recorded.
+            was = (
+                f"\n→ Was wrongly classified as: {wrong} "
+                f"({CATEGORY_NAMES.get(wrong, '')})"
+                if wrong
+                else ""
+            )
+            heading = (
+                f"USER CORRECTION — Cat {c['correct_category']} NOT Cat {wrong}"
+                if wrong
+                else f"USER CORRECTION — Cat {c['correct_category']}"
+            )
+            example_lines.append(
+                f"{heading}\n"
+                f"From: {c.get('sender', '')}\n"
+                f"Subject: {c.get('subject', '')}\n"
+                f"Snippet: {c.get('snippet', '')}\n"
+                f"→ Category: {c['correct_category']} "
+                f"({CATEGORY_NAMES.get(c['correct_category'], '')})"
+                f"{was}"
+            )
+        sections.append("\n\n".join(example_lines))
+
+    formatted = "\n\n".join(sections)
     _corrections_cache = (formatted, now)
     logger.debug(f"Loaded {len(corrections)} confirmed correction(s) into prompt.")
     return formatted

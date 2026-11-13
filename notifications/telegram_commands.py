@@ -329,6 +329,9 @@ async def _cmd_add_correction(data: dict, db, telegram, reply_text: str) -> None
         "sender": sender,
         "subject": "",
         "snippet": f"Rule added via Telegram command",
+        # Distinguishes a blanket sender rule from a per-email correction, which
+        # render differently in the prompt (triage/llm_client.py _load_corrections).
+        "kind": "sender_rule",
         "wrong_category": wrong_cat,
         "wrong_category_name": wrong_name,
         "correct_category": correct_cat,
