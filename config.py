@@ -20,6 +20,17 @@ class Settings(BaseSettings):
     llm_provider: str = "gemini"          # "gemini" | "claude" | "openai"
     gemini_model: str = "gemini-3.5-flash-lite"  # override via GEMINI_MODEL in .env
 
+    # Archive gate (triage/decisions_gate.py). A cheap second opinion from
+    # Gemini's Decisions API before mail is archived unseen. OFF by default: it
+    # is an accuracy improvement on the archive path, not a dependency of it, so
+    # it ships dark and is switched on with DECISIONS_GATE_ENABLED=true.
+    # Threshold 0.85 is deliberately high — a false promotion costs a glance at
+    # the inbox, but a chatty gate undoes the point of archiving at all.
+    decisions_gate_enabled: bool = False
+    decisions_model: str = "gemini-decision-1"
+    decisions_gate_threshold: float = 0.85
+    decisions_timeout_seconds: float = 10.0
+
     # Cloud Run (set after first deployment)
     cloud_run_url: str = ""  # e.g. https://aperture-xxxx-uc.a.run.app
     cloud_run_region: str = "us-central1"

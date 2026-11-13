@@ -26,6 +26,7 @@ from scheduler.llm_backoff import LLMBackoffManager
 from scheduler.snooze import process_snoozes
 from scheduler.unsubscribe_reminder import send_unsubscribe_reminder
 from triage.llm_client import TriageUnavailableError, get_triage_client
+from triage import decisions_gate
 from triage.schemas import TriageResult, outranks
 
 logging.basicConfig(
@@ -147,6 +148,21 @@ async def _triage_and_execute(msg: dict) -> None:
             )
             # Re-apply: the second pass can demote just as the first one can.
             triage_result = _apply_thread_floor(triage_result, floor, msg)
+
+    # Last line of defence before mail is filed away unseen. Only touches
+    # ARCHIVE/UNSUBSCRIBE results, only ever makes them more visible, and is a
+    # no-op when DECISIONS_GATE_ENABLED is off or the call fails. See
+    # triage/decisions_gate.py for why this is a separate model and not a
+    # second pass of the main one.
+    triage_result, _gate_scores = await asyncio.to_thread(
+        decisions_gate.apply,
+        triage_result,
+        msg["sender"],
+        msg["subject"],
+        msg["snippet"],
+        msg["date"],
+    )
+
     await execute(
         triage=triage_result,
         message_id=msg["id"],
