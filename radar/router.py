@@ -33,6 +33,7 @@ matters is reserved slots per topic group, not a bigger number.
 """
 import asyncio
 import hashlib
+import html
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -43,7 +44,7 @@ from google.cloud import firestore
 
 from actions.executor import execute_radar
 from config import settings
-from gmail.client import get_body_urls
+from gmail.client import get_body_urls, get_enriched_snippet
 from matter.client import MatterClient
 from notifications.telegram import TelegramNotifier
 from triage.schemas import TriageResult
@@ -162,10 +163,29 @@ def take_now_slot(db: firestore.Client, now: datetime) -> bool:
 
 # ── Delivery ──────────────────────────────────────────────────────────────────
 
-def _summary_from(snippet: str) -> str:
-    """The producer's so-what line: the snippet with its leading source link removed."""
-    text = re.sub(r"https?://\S+", " ", snippet or "")
-    return re.sub(r"\s+", " ", text).strip() or "(no summary)"
+# Alert body limit. Telegram rejects a message over 4096 characters outright, and
+# the alert adds a header, From and Subject lines, so stay well clear. A producer
+# writes a few lines per item; this only ever bites on a runaway body.
+_SUMMARY_MAX_CHARS = 1500
+
+
+def _summary_from(text: str) -> str:
+    """
+    The producer's text for the alert: links removed, entities decoded, whitespace
+    collapsed, capped at _SUMMARY_MAX_CHARS.
+
+    Built from the full BODY, not Gmail's snippet. The snippet stops near 200
+    characters with the source link counting against that, so the first live NOW
+    test (2026-12-11) arrived cut off mid-sentence; and the snippet spells
+    characters as HTML entities, which the alert's own escaping then showed
+    literally ("Aperture&#39;s").
+    """
+    text = html.unescape(text or "")
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > _SUMMARY_MAX_CHARS:
+        text = text[: _SUMMARY_MAX_CHARS].rsplit(" ", 1)[0] + " …"
+    return text or "(no summary)"
 
 
 def _result(category: int, summary: str, reasoning: str) -> TriageResult:
@@ -183,7 +203,9 @@ async def handle(msg: dict, gmail_service, db: firestore.Client, telegram: Teleg
     now = datetime.now(timezone.utc)
     tier = tier_of(msg.get("subject", ""))
     urls = await asyncio.to_thread(get_body_urls, gmail_service, msg["id"])
-    summary = _summary_from(msg.get("snippet", ""))
+    body = await asyncio.to_thread(get_enriched_snippet, gmail_service, msg["id"], _SUMMARY_MAX_CHARS * 2)
+    # Fall back to the snippet only if the body could not be read at all.
+    summary = _summary_from(body if body is not None else msg.get("snippet", ""))
     subject = msg.get("subject", "")
 
     alert = False

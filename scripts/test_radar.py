@@ -136,9 +136,12 @@ def delivery(db) -> None:
     original_key = settings.matter_api_key
     settings.matter_api_key = settings.matter_api_key or "test"
 
-    def run(subject: str, urls: list[str]):
+    def run(subject: str, urls: list[str], body: str | None = None):
         delivered.clear(); saved.clear()
         router.get_body_urls = lambda svc, mid: urls
+        # The alert text now comes from the full body. None = Gmail could not serve
+        # it, which is the only case that falls back to the snippet.
+        router.get_enriched_snippet = lambda svc, mid, n: body
         msg = {"id": "m1", "thread_id": "t1", "sender": "me", "subject": subject,
                "snippet": f"{urls[0] if urls else ''} The so-what line.",
                "label_ids": ["SENT", "INBOX"], "recipients": "x+radar@gmail.com"}
@@ -150,7 +153,22 @@ def delivery(db) -> None:
         d = run("[RADAR:NOW] Launch", [u])
         check("NOW -> cat 1 alert, unread", d["triage"].category == 1 and d["keep_unread"])
         check("NOW alert is not also saved to Matter", saved == [])
-        check("summary is the so-what, link stripped", d["triage"].summary == "The so-what line.")
+        check("unreadable body falls back to the snippet", d["triage"].summary == "The so-what line.")
+
+        # The first live NOW test (2026-12-11) arrived cut off: the alert was built
+        # from Gmail's ~200-char snippet, with the link eating most of it.
+        long_body = (f"{u}\n" + "Dan&#39;s client announced a partnership. " * 12 + "END-OF-BODY")
+        d = run("[RADAR:NOW] Long one", [f"https://example.org/{uuid.uuid4().hex}"], body=long_body)
+        summary = d["triage"].summary
+        check("alert text is the FULL body, not a 200-char snippet",
+              summary.endswith("END-OF-BODY") and len(summary) > 400, f"{len(summary)} chars")
+        check("HTML entities decoded (no literal &#39;)", "&#39;" not in summary and "Dan's" in summary)
+        check("source link stripped from alert text", "http" not in summary)
+
+        huge = "word " * 2000
+        d = run("[RADAR:READ] Runaway body", [f"https://example.org/{uuid.uuid4().hex}"], body=huge)
+        check(f"alert text capped near {router._SUMMARY_MAX_CHARS} chars (Telegram max 4096)",
+              len(d["triage"].summary) <= router._SUMMARY_MAX_CHARS + 2, f"{len(d['triage'].summary)} chars")
 
         # Dedupe must run BEFORE the cap: a repeat may not spend an alert slot.
         # Asked by the digest session, 2026-12-11. The checks below would pass with
