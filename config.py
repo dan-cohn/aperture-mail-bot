@@ -31,6 +31,26 @@ class Settings(BaseSettings):
     decisions_gate_threshold: float = 0.85
     decisions_timeout_seconds: float = 10.0
 
+    # Radar (radar/router.py) — tagged items from Dan's own signal producers.
+    # Contract: https://claude.ai/artifact/KRHqjTs2EbN1xYNLdrvfRP (settled 2026-12-11).
+    # The plus-address suffix that routes a message down the radar path.
+    radar_address_tag: str = "radar"
+    # NOW cap: at most this many Telegram alerts per rolling window; the rest are
+    # demoted to READ. This cap is what keeps Aperture the only interrupt authority
+    # — without it, whoever writes [RADAR:NOW] decides when Dan is pinged.
+    radar_now_cap: int = 5
+    radar_now_window_days: int = 7
+    # A URL seen within this many days is a repeat: no second alert, no second save.
+    radar_dedupe_days: int = 30
+
+    # Advisor (ADAM, notifications/advisor.py) — a SEPARATE Telegram bot, so its
+    # chat can be muted without muting Aperture's alerts.
+    advisor_bot_token: str = ""  # ADVISOR_BOT_TOKEN
+    # Guards ONLY /internal/advisor-* — deliberately not INTERNAL_SECRET, which also
+    # guards every digest and maintenance trigger. A leaked producer credential can
+    # post a question and read replies, and nothing else.
+    advisor_api_token: str = ""  # ADVISOR_API_TOKEN
+
     # Cloud Run (set after first deployment)
     cloud_run_url: str = ""  # e.g. https://aperture-xxxx-uc.a.run.app
     cloud_run_region: str = "us-central1"

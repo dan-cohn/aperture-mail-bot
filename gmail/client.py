@@ -14,7 +14,9 @@ from auth.gmail_auth import get_valid_credentials
 logger = logging.getLogger(__name__)
 
 _USER = "me"
-_METADATA_HEADERS = ["From", "Subject", "Date"]
+# To/Cc/Delivered-To are read for radar routing (radar/router.py): a radar item is
+# recognised by its plus-address, which only ever appears in a recipient header.
+_METADATA_HEADERS = ["From", "To", "Cc", "Delivered-To", "Subject", "Date"]
 
 
 def build_gmail_service(db: firestore.Client):
@@ -63,6 +65,11 @@ def get_message_metadata(service, message_id: str) -> dict:
         "date": headers.get("Date", ""),
         "snippet": msg.get("snippet", ""),
         "label_ids": msg.get("labelIds", []),
+        # Every recipient header joined, lower-cased — only ever matched against,
+        # never displayed, so one flat string is all the router needs.
+        "recipients": " ".join(
+            headers.get(h, "") for h in ("To", "Cc", "Delivered-To")
+        ).lower(),
     }
 
 
@@ -124,6 +131,55 @@ def get_enriched_snippet(service, message_id: str, max_chars: int = 1200) -> str
     except Exception as exc:
         logger.warning(f"Body enrichment failed for {message_id}: {exc}")
         return None
+
+
+_URL_RE = re.compile(r"""https?://[^\s<>"')\]]+""", re.IGNORECASE)
+_HREF_RE = re.compile(r"""href\s*=\s*["'](https?://[^"']+)["']""", re.IGNORECASE)
+
+
+def _iter_parts(payload: dict):
+    """Yield every leaf MIME part, depth first."""
+    parts = payload.get("parts") or []
+    if not parts:
+        yield payload
+        return
+    for part in parts:
+        yield from _iter_parts(part)
+
+
+def get_body_urls(service, message_id: str) -> list[str]:
+    """
+    Every http(s) URL in a message body, in order of appearance, without repeats.
+
+    Reads hrefs out of HTML parts as well as bare URLs out of text: a producer that
+    sends HTML with link text ("Read the release notes") would otherwise yield no
+    URL at all once tags are stripped, which is what _extract_body_text does.
+    Returns [] on failure — callers treat "no URL" as "nothing to dedupe or save".
+    """
+    try:
+        msg = get_message(service, message_id, fmt="full")
+    except Exception as exc:
+        logger.warning(f"URL extraction failed for {message_id}: {exc}")
+        return []
+
+    found: list[str] = []
+    for part in _iter_parts(msg.get("payload", {})):
+        data = part.get("body", {}).get("data", "")
+        if not data:
+            continue
+        raw = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", errors="replace")
+        if part.get("mimeType") == "text/html":
+            found.extend(_HREF_RE.findall(raw))
+        found.extend(_URL_RE.findall(raw))
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for url in found:
+        url = url.rstrip(".,;:!?")  # sentence punctuation is never part of a link
+        if url not in seen:
+            seen.add(url)
+            ordered.append(url)
+    return ordered
 
 
 def get_otp_from_message(service, message_id: str) -> str | None:

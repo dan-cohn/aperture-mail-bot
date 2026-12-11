@@ -26,6 +26,7 @@ from scheduler.llm_backoff import LLMBackoffManager
 from scheduler.snooze import process_snoozes
 from scheduler.unsubscribe_reminder import send_unsubscribe_reminder
 from triage.llm_client import TriageUnavailableError, get_triage_client
+from radar import router as radar
 from triage import decisions_gate
 from triage.schemas import TriageResult, outranks
 
@@ -64,6 +65,13 @@ async def lifespan(app: FastAPI):
 
 async def _process_message(msg: dict) -> None:
     """Triage and execute a single message. Raises TriageUnavailableError on LLM 503."""
+    # Mail Dan sends himself now reaches this point (pubsub_handler no longer drops
+    # SENT, so radar items can arrive). Anything self-sent that is NOT radar keeps
+    # its old treatment: ignored, and never claimed, so it leaves no trace here.
+    if radar.is_self_sent(msg) and not radar.is_radar(msg):
+        logger.debug(f"Self-sent, not radar — ignoring {msg['id']}.")
+        return
+
     # Pub/Sub can redeliver the same history record, which would triage and alert
     # the message twice. create() on a deterministic doc id is atomic, so only the
     # first delivery gets past this point.
@@ -78,7 +86,10 @@ async def _process_message(msg: dict) -> None:
         return
 
     try:
-        await _triage_and_execute(msg)
+        if radar.is_radar(msg):
+            await radar.handle(msg, await asyncio.to_thread(build_gmail_service, db), db, telegram)
+        else:
+            await _triage_and_execute(msg)
     except Exception:
         # Release the claim so a retry (LLM backoff queue, Pub/Sub redelivery)
         # can process this message instead of being skipped as a duplicate.
@@ -242,7 +253,9 @@ async def gmail_webhook(request: Request):
     logger.info(f"Triaging {len(messages)} new message(s)…")
 
     for msg in messages:
-        if backoff_manager.is_blocked():
+        # Radar never calls Gemini, so a Gemini outage must not hold it in the
+        # backoff queue — it would delay an alert for an outage it cannot hit.
+        if backoff_manager.is_blocked() and not radar.is_radar(msg):
             backoff_manager.enqueue(msg)
             continue
         try:

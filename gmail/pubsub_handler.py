@@ -2,7 +2,8 @@
 Processes a Gmail Pub/Sub notification:
   1. Loads the last-known historyId from Firestore.
   2. Calls Gmail history.list() to get messages added since that point.
-  3. Filters out SENT / DRAFT / SPAM and non-INBOX messages.
+  3. Filters out DRAFT / SPAM / CHAT and non-INBOX messages. Self-sent
+     mail (SENT+INBOX) passes through; main.py decides whether it is radar.
   4. Fetches metadata (headers + snippet) for each qualifying message.
   5. Advances the stored historyId to the notification's value.
 """
@@ -18,8 +19,14 @@ logger = logging.getLogger(__name__)
 _COLLECTION = "aperture_config"
 _WATCH_DOC = "gmail_watch"
 
-# Labels that mean we should ignore the message entirely
-_SKIP_LABELS = {"SENT", "DRAFT", "SPAM", "CHAT"}
+# Labels that mean we should ignore the message entirely.
+#
+# SENT is NOT here, though Aperture still ignores Dan's own outgoing mail. Mail
+# he sends to HIMSELF carries SENT and INBOX together, and that is exactly how
+# radar items arrive (radar/router.py) — so SENT+INBOX must reach main.py, which
+# routes it as radar or drops it. Mail sent to anyone else never gets INBOX, so
+# the INBOX check below still excludes it.
+_SKIP_LABELS = {"DRAFT", "SPAM", "CHAT"}
 
 
 def _get_stored_history_id(db: firestore.Client) -> str | None:

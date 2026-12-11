@@ -205,6 +205,54 @@ async def execute(
     _log_triage(db, triage, message_id, thread_id, sender, subject, action)
 
 
+RADAR_LABEL = "Aperture/Radar"
+
+
+async def execute_radar(
+    triage: TriageResult,
+    message_id: str,
+    thread_id: str,
+    sender: str,
+    subject: str,
+    keep_unread: bool,
+    gmail_service,
+    db: firestore.Client,
+    telegram: TelegramNotifier,
+) -> None:
+    """
+    Deliver a radar item (radar/router.py). Not routed through execute(), on purpose:
+
+    * cat 9's INBOX action marks mail READ, but a radar READ item is left UNREAD so it
+      is visibly waiting — the one place radar departs from a category's normal
+      semantics (Dan's call, 2026-12-11). keep_unread=False is only for repeats.
+    * UNREAD is ADDED, not merely left alone: mail Dan sends himself can arrive
+      already read, and an alert he has to dig for is no alert.
+    * Every radar item also carries Aperture/Radar, so the stream is separable in
+      Gmail even though it shares cat 1 / cat 9 with ordinary mail.
+    """
+    label_name = CATEGORY_LABELS.get(triage.category)
+    label_id = _get_label(gmail_service, label_name) if label_name else None
+    add = [x for x in (label_id, _get_label(gmail_service, RADAR_LABEL)) if x]
+    remove: list[str] = []
+    if keep_unread:
+        add.append("UNREAD")
+    else:
+        remove.append("UNREAD")
+    if triage.action == "ALERT":
+        add.append("STARRED")
+
+    logger.info(
+        f"Executing radar cat={triage.category} action={triage.action} "
+        f"unread={keep_unread} | message={message_id} | subject='{subject[:60]}'"
+    )
+    modify_message(gmail_service, message_id, add_labels=add, remove_labels=remove)
+    if triage.action == "ALERT":
+        await telegram.send_alert(triage, sender, subject, message_id)
+
+    _clear_other_category_labels(gmail_service, thread_id, label_id)
+    _log_triage(db, triage, message_id, thread_id, sender, subject, triage.action)
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _get_label(gmail_service, name: str) -> str:
