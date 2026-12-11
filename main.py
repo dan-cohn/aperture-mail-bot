@@ -129,6 +129,40 @@ def _apply_thread_floor(triage: TriageResult, floor: int | None, msg: dict) -> T
     })
 
 
+def _apply_enrichment_floor(first: TriageResult, second: TriageResult, msg: dict) -> TriageResult:
+    """
+    Let the full-body second pass improve an alert's summary, never lower its category.
+
+    The second pass exists to put details buried in HTML (codes, amounts, merchant
+    names) into the alert text. But its result used to replace the first pass
+    wholesale, and a full body is mostly template: tracking links, ad pixels,
+    marketing chrome. Over the 30 days to 2026-12-11 it demoted 21 of 102 alerts,
+    about 16 of them wrongly: six Google security alerts sent to the digest, a
+    bill archived, personal trip threads demoted, and a genuine United account-
+    security email sent to unsubscribe. It was right roughly five times
+    (forwarded receipts and order confirmations), and a false alert costs a glance
+    where a false archive costs a miss — the trade Dan set for the archive gate.
+
+    Same ratchet as the thread floor: the category is the better-ranked of the two
+    passes. The second pass's summary is always kept, since that is its job.
+    """
+    if not outranks(first.category, second.category):
+        return second
+    logger.info(
+        f"Enrichment floor held cat {second.category} at cat {first.category}: "
+        f"'{msg.get('subject', '')[:50]}'"
+    )
+    return second.model_copy(update={
+        "category": first.category,
+        "is_urgent": first.is_urgent,
+        "reasoning": (
+            f"{second.reasoning} [Enrichment floor: the first pass said cat "
+            f"{first.category}; the full-body pass may refine the summary but not "
+            f"lower the category.]"
+        ),
+    })
+
+
 async def _triage_and_execute(msg: dict) -> None:
     """Run triage for a single message and carry out the resulting action."""
     # The Gmail and Gemini clients are synchronous. Calling them directly from
@@ -154,14 +188,17 @@ async def _triage_and_execute(msg: dict) -> None:
         enriched = await asyncio.to_thread(get_enriched_snippet, gmail_service, msg["id"])
         if enriched:
             logger.debug(f"Re-triaging ALERT with full body: '{msg['subject'][:60]}'")
-            triage_result = await asyncio.to_thread(
+            second = await asyncio.to_thread(
                 triage_client.triage,
                 sender=msg["sender"],
                 subject=msg["subject"],
                 snippet=enriched,
                 date=msg["date"],
             )
-            # Re-apply: the second pass can demote just as the first one can.
+            triage_result = _apply_enrichment_floor(triage_result, second, msg)
+            # Now always a no-op: the enrichment floor keeps at least the first
+            # pass's rank, which already includes the thread floor. Kept so the
+            # thread floor still holds if the enrichment floor is ever removed.
             triage_result = _apply_thread_floor(triage_result, floor, msg)
 
     # Last line of defence before mail is filed away unseen. Only touches
