@@ -152,7 +152,16 @@ def delivery(db) -> None:
         check("NOW alert is not also saved to Matter", saved == [])
         check("summary is the so-what, link stripped", d["triage"].summary == "The so-what line.")
 
+        # Dedupe must run BEFORE the cap: a repeat may not spend an alert slot.
+        # Asked by the digest session, 2026-12-11. The checks below would pass with
+        # the order swapped (both end with the over-cap item demoted), so this one
+        # reads the window directly.
+        window = db.collection(router._CAP_DOC[0]).document(router._CAP_DOC[1])
+        slots_before = len((window.get().to_dict() or {}).get("sent", []))
         d = run("[RADAR:NOW] Same launch, new headline", [u + "?utm_campaign=z"])
+        slots_after = len((window.get().to_dict() or {}).get("sent", []))
+        check("a repeat does not spend an alert slot", slots_after == slots_before,
+              f"slots {slots_before} -> {slots_after}")
         check("repeat NOW does not alert", d["triage"].category == 9)
         check("repeat NOW is filed read", d["keep_unread"] is False)
         check("repeat NOW is not saved", saved == [])
