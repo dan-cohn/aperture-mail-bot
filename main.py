@@ -4,11 +4,14 @@ FastAPI entry point for Cloud Run.
 """
 import asyncio
 import base64
+import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
@@ -17,6 +20,7 @@ from config import settings
 from gmail.client import build_gmail_service, get_enriched_snippet
 from gmail.pubsub_handler import process_notification
 from gmail.watch import setup_watch
+from notifications import advisor
 from notifications.telegram import TelegramNotifier
 from notifications.telegram_commands import handle_message
 from notifications.telegram_webhook import handle_callback
@@ -298,6 +302,80 @@ async def telegram_webhook(request: Request):
         if chat_id == settings.telegram_chat_id and text:
             await handle_message(text, db, telegram)
 
+    return {"ok": True}
+
+
+# ── Advisor (ADAM) ────────────────────────────────────────────────────────────
+#
+# A credential of its own, not INTERNAL_SECRET: that one also guards every digest
+# and maintenance trigger, and the advisor's caller is an outside scheduled task.
+# A leaked advisor token can post a question and read replies, and nothing else.
+
+async def verify_advisor_token(x_advisor_token: str = Header(...)):
+    if not settings.advisor_api_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ADVISOR_API_TOKEN is not configured.",
+        )
+    # Constant-time: this endpoint is called from outside, so a plain != would
+    # leak, through timing, how much of a guessed token was right.
+    if not hmac.compare_digest(x_advisor_token.strip(), settings.advisor_api_token.strip()):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+
+
+class AdvisorQuestion(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    context: str = Field(default="", max_length=2000)
+
+
+@app.post(
+    "/internal/advisor-question",
+    status_code=status.HTTP_200_OK,
+    tags=["advisor"],
+    dependencies=[Depends(verify_advisor_token)],
+)
+async def post_advisor_question(body: AdvisorQuestion):
+    """Send the day's question to Dan through ADAM."""
+    try:
+        return await advisor.send_question(db, body.question, body.context)
+    except advisor.AdvisorNotConfigured as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except advisor.AdvisorSendFailed as exc:
+        # 502, not 500: Aperture is fine; Telegram refused. The usual cause is that
+        # Dan has not pressed Start in ADAM, and the producer should hear that.
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Telegram refused: {exc}")
+
+
+@app.get(
+    "/internal/advisor-replies",
+    status_code=status.HTTP_200_OK,
+    tags=["advisor"],
+    dependencies=[Depends(verify_advisor_token)],
+)
+async def get_advisor_replies(
+    since: datetime | None = Query(default=None, description="ISO 8601; default: the last 7 days"),
+):
+    """Dan's replies received after `since`, oldest first, each with its question."""
+    if since is None:
+        since = datetime.now(timezone.utc) - timedelta(days=7)
+    elif since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    replies = await asyncio.to_thread(advisor.list_replies, db, since)
+    return {"replies": replies}
+
+
+@app.post("/webhook/advisor", status_code=status.HTTP_200_OK, tags=["webhook"])
+async def advisor_webhook(request: Request):
+    """
+    ADAM's Telegram webhook. Shares TELEGRAM_WEBHOOK_SECRET with Aperture's bot:
+    both prove only that a request came from Telegram, and one less secret to rotate
+    costs nothing here — ADAM's webhook can write a reply and nothing else.
+    """
+    if settings.telegram_webhook_secret:
+        token = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(token, settings.telegram_webhook_secret):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    await advisor.handle_update(db, await request.json())
     return {"ok": True}
 
 

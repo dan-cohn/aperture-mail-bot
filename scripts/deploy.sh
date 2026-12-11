@@ -110,7 +110,7 @@ if [ "$QUICK" = false ]; then
       value="${value%%#*}"
       value="${value%"${value##*[![:space:]]}"}"  # rtrim
       case "$key" in
-        TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|GEMINI_API_KEY|INTERNAL_SECRET|TELEGRAM_WEBHOOK_SECRET|CLOUDFLARE_TUNNEL_TOKEN|MATTER_API_KEY)
+        TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|GEMINI_API_KEY|INTERNAL_SECRET|TELEGRAM_WEBHOOK_SECRET|CLOUDFLARE_TUNNEL_TOKEN|MATTER_API_KEY|ADVISOR_BOT_TOKEN|ADVISOR_API_TOKEN)
           push_secret "aperture-$key" "$value"
           ;;
       esac
@@ -120,7 +120,7 @@ if [ "$QUICK" = false ]; then
   fi
 
   echo "--- Cleaning up old secret versions..."
-  for secret in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID GEMINI_API_KEY INTERNAL_SECRET TELEGRAM_WEBHOOK_SECRET CLOUDFLARE_TUNNEL_TOKEN MATTER_API_KEY; do
+  for secret in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID GEMINI_API_KEY INTERNAL_SECRET TELEGRAM_WEBHOOK_SECRET CLOUDFLARE_TUNNEL_TOKEN MATTER_API_KEY ADVISOR_BOT_TOKEN ADVISOR_API_TOKEN; do
     cleanup_secret_versions "aperture-$secret"
     echo "  ✓ aperture-$secret"
   done
@@ -148,7 +148,7 @@ if [ "$QUICK" = false ]; then
   gcloud tasks queues create aperture-tasks \
     --location="$REGION" --project="$PROJECT_ID"
 
-  for secret in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID GEMINI_API_KEY INTERNAL_SECRET TELEGRAM_WEBHOOK_SECRET CLOUDFLARE_TUNNEL_TOKEN MATTER_API_KEY; do
+  for secret in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID GEMINI_API_KEY INTERNAL_SECRET TELEGRAM_WEBHOOK_SECRET CLOUDFLARE_TUNNEL_TOKEN MATTER_API_KEY ADVISOR_BOT_TOKEN ADVISOR_API_TOKEN; do
     gcloud secrets add-iam-policy-binding "aperture-$secret" \
       --member="serviceAccount:$SA" \
       --role="roles/secretmanager.secretAccessor" \
@@ -211,7 +211,7 @@ gcloud run deploy "$SERVICE_NAME" \
   `# without being replaced. Probing /health kills a hung container in ~90s.` \
   --liveness-probe="httpGet.path=/health,initialDelaySeconds=30,periodSeconds=30,timeoutSeconds=5,failureThreshold=3" \
   --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,FIRESTORE_DATABASE=aperture-db,PUBSUB_TOPIC=aperture-gmail-push,PUBSUB_SUBSCRIPTION=aperture-gmail-push-sub,LLM_PROVIDER=gemini,GEMINI_MODEL=gemini-3.5-flash-lite,DECISIONS_GATE_ENABLED=true,TIMEZONE=America/Chicago,LOG_LEVEL=INFO,ENVIRONMENT=production,CLOUD_RUN_REGION=$REGION,DASHBOARD_VM_CONTROL_URL=$DASHBOARD_VM_CONTROL_URL" \
-  --set-secrets="TELEGRAM_BOT_TOKEN=aperture-TELEGRAM_BOT_TOKEN:latest,TELEGRAM_CHAT_ID=aperture-TELEGRAM_CHAT_ID:latest,GEMINI_API_KEY=aperture-GEMINI_API_KEY:latest,INTERNAL_SECRET=aperture-INTERNAL_SECRET:latest,TELEGRAM_WEBHOOK_SECRET=aperture-TELEGRAM_WEBHOOK_SECRET:latest,MATTER_API_KEY=aperture-MATTER_API_KEY:latest"
+  --set-secrets="TELEGRAM_BOT_TOKEN=aperture-TELEGRAM_BOT_TOKEN:latest,TELEGRAM_CHAT_ID=aperture-TELEGRAM_CHAT_ID:latest,GEMINI_API_KEY=aperture-GEMINI_API_KEY:latest,INTERNAL_SECRET=aperture-INTERNAL_SECRET:latest,TELEGRAM_WEBHOOK_SECRET=aperture-TELEGRAM_WEBHOOK_SECRET:latest,MATTER_API_KEY=aperture-MATTER_API_KEY:latest,ADVISOR_BOT_TOKEN=aperture-ADVISOR_BOT_TOKEN:latest,ADVISOR_API_TOKEN=aperture-ADVISOR_API_TOKEN:latest"
 
 # ── Step 8: Print the service URL ─────────────────────────────────────────────
 SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
@@ -250,6 +250,32 @@ if [ -n "$BOT_TOKEN" ]; then
   fi
 else
   echo "WARNING: TELEGRAM_BOT_TOKEN not found in .env — skipping webhook registration"
+fi
+
+# ── Step 9b: Register ADAM's webhook ─────────────────────────────────────────
+# ADAM (notifications/advisor.py) is a separate bot, so a separate setWebhook. It
+# reuses TELEGRAM_WEBHOOK_SECRET: both secrets only prove a request came from
+# Telegram, and ADAM's webhook can do nothing but store a reply.
+echo "--- Registering ADAM (advisor) webhook..."
+ADVISOR_BOT_TOKEN=$(grep '^ADVISOR_BOT_TOKEN=' .env | cut -d'=' -f2- | sed 's/#.*//' | xargs)
+if [ -n "$ADVISOR_BOT_TOKEN" ]; then
+  ADV_URL="$SERVICE_URL/webhook/advisor"
+  ADV_PAYLOAD="{\"url\": \"$ADV_URL\", \"allowed_updates\": [\"message\"]"
+  if [ -n "$WEBHOOK_SECRET" ]; then
+    ADV_PAYLOAD="$ADV_PAYLOAD, \"secret_token\": \"$WEBHOOK_SECRET\""
+  fi
+  ADV_PAYLOAD="$ADV_PAYLOAD}"
+  ADV_RESPONSE=$(curl -s -X POST \
+    "https://api.telegram.org/bot${ADVISOR_BOT_TOKEN}/setWebhook" \
+    -H "Content-Type: application/json" \
+    -d "$ADV_PAYLOAD")
+  if echo "$ADV_RESPONSE" | grep -q '"ok":true'; then
+    echo "ADAM webhook registered: $ADV_URL"
+  else
+    echo "WARNING: ADAM webhook registration failed: $ADV_RESPONSE"
+  fi
+else
+  echo "WARNING: ADVISOR_BOT_TOKEN not found in .env — skipping ADAM webhook"
 fi
 
 # ── Step 10: Build and deploy dashboard ──────────────────────────────────────
