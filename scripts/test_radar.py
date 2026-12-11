@@ -61,6 +61,33 @@ def pure() -> None:
     check("path case is kept", n("https://x.com/Article") != n("https://x.com/article"))
 
 
+def extraction() -> None:
+    """The exact shape of the first live radar email (2026-12-11), which exposed this."""
+    print("\nLink extraction (Gmail-wrapped links)")
+    import base64
+    import gmail.client as gc
+    wrapped = ("https://www.google.com/url?q=https://example.com/aperture-radar-live-test"
+               "&source=gmail&ust=1797103107824000&sa=E")
+    b64 = lambda t: base64.urlsafe_b64encode(t.encode()).decode()
+    payload = {"payload": {"parts": [
+        {"mimeType": "text/plain", "body": {"data": b64(wrapped + "\nThe so-what.")}},
+        {"mimeType": "text/html", "body": {"data": b64("<div>" + wrapped.replace("&", "&amp;") + "<br/></div>")}},
+    ]}}
+    real_get = gc.get_message
+    gc.get_message = lambda svc, mid, fmt="full": payload
+    try:
+        urls = gc.get_body_urls(None, "x")
+    finally:
+        gc.get_message = real_get
+    check("redirect unwrapped to the real link, text+HTML counted once",
+          urls == ["https://example.com/aperture-radar-live-test"], str(urls))
+    later = wrapped.replace("1797103107824000", "1797999999999999")
+    check("same story sent later dedupes (ust differs per send)",
+          router.normalize_url(gc._unwrap(wrapped)) == router.normalize_url(gc._unwrap(later)))
+    check("a Google search link is NOT unwrapped",
+          gc._unwrap("https://www.google.com/search?q=https://x.com") == "https://www.google.com/search?q=https://x.com")
+
+
 def with_test_storage():
     """Point the router at throwaway Firestore names for the duration of a check."""
     run = uuid.uuid4().hex[:8]
@@ -160,6 +187,7 @@ def delivery(db) -> None:
 
 if __name__ == "__main__":
     pure()
+    extraction()
     db = firestore.Client(project=settings.gcp_project_id, database=settings.firestore_database)
     # Two separate throwaway namespaces — the delivery checks need an empty window
     # and seen-set — and each is deleted whether or not its checks pass.

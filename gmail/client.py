@@ -3,6 +3,7 @@ Thin wrapper around the Gmail API v1 service object.
 Centralises auth and service construction; avoids re-building per request.
 """
 import base64
+import html
 import logging
 import re
 
@@ -134,6 +135,25 @@ def get_enriched_snippet(service, message_id: str, max_chars: int = 1200) -> str
 
 
 _URL_RE = re.compile(r"""https?://[^\s<>"')\]]+""", re.IGNORECASE)
+
+# Gmail rewrites links in mail sent through its API into its own redirector:
+#   https://www.google.com/url?q=<real link>&source=gmail&ust=<send time>&sa=E
+# Found by the first live radar test (2026-12-11). Left wrapped, every link differs
+# per send (ust is a timestamp), so dedupe would never recognise a repeat, and the
+# plain-text and HTML parts (&amp; vs &) would count one link as two.
+_REDIRECT_HOSTS = {"google.com", "www.google.com"}
+
+
+def _unwrap(url: str) -> str:
+    """The real target of a Google redirect link; any other URL unchanged."""
+    from urllib.parse import parse_qs, urlsplit
+
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() in _REDIRECT_HOSTS and parts.path == "/url":
+        target = (parse_qs(parts.query).get("q") or [""])[0]
+        if target.lower().startswith(("http://", "https://")):
+            return target
+    return url
 _HREF_RE = re.compile(r"""href\s*=\s*["'](https?://[^"']+)["']""", re.IGNORECASE)
 
 
@@ -169,13 +189,16 @@ def get_body_urls(service, message_id: str) -> list[str]:
             continue
         raw = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", errors="replace")
         if part.get("mimeType") == "text/html":
+            # Entities first: the HTML part spells & as &amp;, and without decoding
+            # the same link reads as a different URL than in the text part.
+            raw = html.unescape(raw)
             found.extend(_HREF_RE.findall(raw))
         found.extend(_URL_RE.findall(raw))
 
     seen: set[str] = set()
     ordered: list[str] = []
     for url in found:
-        url = url.rstrip(".,;:!?")  # sentence punctuation is never part of a link
+        url = _unwrap(url.rstrip(".,;:!?"))  # sentence punctuation is never part of a link
         if url not in seen:
             seen.add(url)
             ordered.append(url)
